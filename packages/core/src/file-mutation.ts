@@ -2,7 +2,7 @@ export * as FileMutation from "./file-mutation.js"
 
 import { isUtf8 } from "node:buffer"
 import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
-import { Context, Effect, Layer, Schema } from "effect"
+import { Context, Effect, Layer, Schema, Stream } from "effect"
 import { KeyedMutex } from "./effect/keyed-mutex.js"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Bom } from "@opencode/util/bom"
@@ -18,6 +18,11 @@ export interface WriteInput {
   readonly content: string | Uint8Array
 }
 
+export interface WriteStreamInput<E = never> {
+  readonly target: Target
+  readonly content: Stream.Stream<Uint8Array, E>
+}
+
 export interface TextWriteInput {
   readonly target: Target
   readonly content: string
@@ -28,6 +33,10 @@ export interface WriteResult {
   readonly target: string
   readonly resource: string
   readonly existed: boolean
+}
+
+export interface WriteStreamResult extends WriteResult {
+  readonly bytesWritten: number
 }
 
 export interface TextWriteResult extends WriteResult {
@@ -43,6 +52,8 @@ export interface Interface {
     targets: ReadonlyArray<Environment.Place | string>,
   ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E | Environment.Failed, R>
   readonly write: (input: WriteInput) => Effect.Effect<WriteResult, Environment.Failed>
+  /** Stream bytes into a file, creating missing parent directories and replacing atomically when supported. */
+  readonly writeStream: <E>(input: WriteStreamInput<E>) => Effect.Effect<WriteStreamResult, E | Environment.Failed>
   /** Add bytes to the end of a file, creating it when missing. */
   readonly append: (input: WriteInput) => Effect.Effect<WriteResult, Environment.Failed>
   /** Write text while retaining an existing UTF-8 BOM and emitting at most one BOM. */
@@ -155,6 +166,38 @@ const layer = Layer.effect(
 
     const write = Effect.fn("FileMutation.write")((input: WriteInput) => put(input, "write"))
 
+    const writeStream = Effect.fn("FileMutation.writeStream")(<E>(input: WriteStreamInput<E>) =>
+      operationLocks.withLock(FileAccess.key(input.target))(
+        Effect.gen(function* () {
+          const files = input.target.environment.files
+          const absolute = input.target.absolute
+          const existed = yield* files.stat(absolute).pipe(
+            Effect.as(true),
+            Effect.catchTag("Environment.NotFound", () => Effect.succeed(false)),
+          )
+          if (!existed) yield* files.mkdir(input.target.environment.path.dirname(absolute))
+          let bytesWritten = 0
+          const counted = Stream.tap(input.content, (chunk) =>
+            Effect.sync(() => {
+              bytesWritten += chunk.byteLength
+            }),
+          )
+          if (files.writeStream) {
+            yield* files.writeStream(absolute, counted)
+            return { ...writeResult(input.target, existed), bytesWritten }
+          }
+          let started = false
+          yield* Stream.runForEach(counted, (chunk) => {
+            if (started) return files.append(absolute, chunk)
+            started = true
+            return files.write(absolute, chunk)
+          })
+          if (!started) yield* files.write(absolute, new Uint8Array(0))
+          return { ...writeResult(input.target, existed), bytesWritten }
+        }),
+      ),
+    )
+
     const append = Effect.fn("FileMutation.append")((input: WriteInput) => put(input, "append"))
 
     const writeTextPreservingBom = Effect.fn("FileMutation.writeTextPreservingBom")((input: TextWriteInput) =>
@@ -177,7 +220,7 @@ const layer = Layer.effect(
       ),
     )
 
-    return Service.of({ withLock, write, append, writeTextPreservingBom })
+    return Service.of({ withLock, write, writeStream, append, writeTextPreservingBom })
   }),
 )
 

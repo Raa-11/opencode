@@ -2,11 +2,8 @@ export * as CodeModeBun from "./bun.js"
 
 import { Extension, Host } from "@opencode/codemode"
 import { Glob } from "@opencode/util/glob"
-import { isUtf8 } from "buffer"
 import { Context, Effect, Option } from "effect"
-import { constants } from "os"
 import path from "path"
-import { fileURLToPath } from "url"
 import { Environment } from "../environment/index.js"
 import { EnvironmentPath } from "../environment/path.js"
 import { FileAccess } from "../file-access.js"
@@ -16,6 +13,7 @@ import { Permission } from "../permission.js"
 import { fileDiff } from "../tool/plugin/file-diff.js"
 import { CodeModeDiffs } from "./diffs.js"
 import { CodeModeExecution, later } from "./execution.js"
+import { decode, followed, method, mime, nodeError, owned, toPath, utf8 } from "./file.js"
 
 /** The session's file services, which the `Bun` global reads and writes through. */
 export type Services = FileAccess.Service | FileWrite.Service | FileMutation.Service
@@ -162,18 +160,6 @@ const stat = (handle: Handle) =>
     })),
   )
 
-// What a path leads to, through a symlink: reading zero bytes resolves one. A directory behind a link keeps the
-// link's own size.
-const followed = (files: Environment.Files, absolute: string) =>
-  Effect.flatMap(files.stat(absolute), (own) =>
-    own.type !== "symlink"
-      ? Effect.succeed(own)
-      : files.read(absolute, { offset: 0, length: 0 }).pipe(
-          Effect.map((result) => result.info),
-          Effect.catchTag("Environment.WrongKind", (error) => Effect.succeed({ ...own, type: error.actual })),
-        ),
-  )
-
 // As in Bun, `delete` removes a file, never a directory. It holds the file's mutation lock, as a patch that deletes
 // a file does.
 const remove = (handle: Handle) =>
@@ -227,11 +213,11 @@ const put = (
           (yield* typeOf(target.environment.files, target.environment.path.dirname(target.absolute))) === undefined
         )
           return yield* new Environment.NotFound({ path: target.absolute })
-        const after = options.diff ? text(bytes) : undefined
+        const after = options.diff ? utf8(bytes) : undefined
         const before =
           after === undefined || options.append || type === undefined
             ? ""
-            : text((yield* target.environment.files.read(target.absolute)).bytes)
+            : utf8((yield* target.environment.files.read(target.absolute)).bytes)
         const status = type === undefined ? "added" : "modified"
         const preview =
           after !== undefined && before !== undefined ? fileDiff(target.resource, before, after, status) : undefined
@@ -254,22 +240,12 @@ const typeOf = (files: Environment.Files, absolute: string) =>
     Effect.catchTag("Environment.NotFound", () => Effect.undefined),
   )
 
-// Bytes as text when they are valid UTF-8.
-const text = (bytes: Uint8Array) =>
-  isUtf8(bytes) ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString() : undefined
-
 /** A BunFile given as a `fetch` body, read to a Blob of its type, which Bun sends as the Content-Type. Any other value is left as it is. */
 export const body = <A>(value: A) => {
   const from = handleOf(value)
   if (!from) return Effect.succeed(value)
   return Effect.map(read(from), (bytes) => new Blob([owned(bytes)], { type: from.type }))
 }
-
-// A Blob part can't be backed by a SharedArrayBuffer, which a workspace provider's driver may return. Other bytes go in as they are: Blob copies them itself.
-const owned = (bytes: Uint8Array) =>
-  bytes.buffer instanceof ArrayBuffer
-    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    : new Uint8Array(bytes)
 
 const handleOf = (value: unknown) => {
   const bytes = method(value, "bytes")
@@ -296,14 +272,6 @@ const unwritable = () =>
     "Bun.write expects a string, a Uint8Array, an ArrayBuffer, a BunFile, or a Response as the data to write.",
   )
 
-// A value from a program is a plain copy, so its functions are among its own entries.
-const method = (value: unknown, key: string) => {
-  if (typeof value !== "object" || value === null || ArrayBuffer.isView(value) || value instanceof ArrayBuffer)
-    return undefined
-  const found: unknown = Object.entries(value).find(([name]) => name === key)?.[1]
-  return typeof found === "function" ? found : undefined
-}
-
 // Like Bun, a number or a boolean is written as its text.
 const toBytes = (value: unknown) => {
   if (typeof value === "string") return Buffer.from(value)
@@ -311,9 +279,6 @@ const toBytes = (value: unknown) => {
   if (value instanceof Uint8Array) return value
   if (value instanceof ArrayBuffer) return new Uint8Array(value)
 }
-
-// As `text()` does in Bun: UTF-8 without a leading byte order mark.
-const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes)
 
 // A subset of Bun's FileSink. Chunks collect here until a flush: the first replaces the file and later ones append to
 // it, so a long write asks edit once per flush, with what that flush adds, not once per chunk. Bun's own sink writes
@@ -522,72 +487,10 @@ const supports = (api: string, options: object | undefined, supported: ReadonlyA
   )
 }
 
-const toPath = (input: string | URL) =>
-  typeof input === "string" && !input.startsWith("file:") ? input : fileURLToPath(input)
-
-const messages = {
-  ENOENT: "no such file or directory",
-  EISDIR: "illegal operation on a directory",
-  ENOTDIR: "not a directory",
-}
-
-const nodeError = (error: unknown, syscall: string, file: string) => {
-  const code = codeOf(error)
-  if (code)
-    return Object.assign(new Error(`${code}: ${messages[code]}, ${syscall} '${file}'`), {
-      code,
-      errno: -constants.errno[code],
-      syscall,
-      path: file,
-    })
-  if (error instanceof Environment.Failed && error.cause instanceof Error) return error.cause
-  return error
-}
-
-const codeOf = (error: unknown) => {
-  if (error instanceof Environment.NotFound) return "ENOENT"
-  if (error instanceof Environment.WrongKind) return error.actual === "directory" ? "EISDIR" : "ENOTDIR"
-}
-
-// Bun's MIME types for common extensions, with the charset Bun adds to some text types.
-const types = Object.fromEntries(
-  Object.entries({
-    "text/plain;charset=utf-8": ["txt", "log", "ini"],
-    "text/javascript;charset=utf-8": ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"],
-    "application/json;charset=utf-8": ["json", "map"],
-    "text/html;charset=utf-8": ["html", "htm"],
-    "text/css;charset=utf-8": ["css"],
-    "text/markdown": ["md"],
-    "text/csv": ["csv"],
-    "text/yaml": ["yaml", "yml"],
-    "application/toml": ["toml"],
-    "application/xml": ["xml"],
-    "application/pdf": ["pdf"],
-    "application/zip": ["zip"],
-    "application/gzip": ["gz"],
-    "application/x-tar": ["tar"],
-    "application/wasm": ["wasm"],
-    "image/svg+xml": ["svg"],
-    "image/png": ["png"],
-    "image/jpeg": ["jpg", "jpeg"],
-    "image/gif": ["gif"],
-    "image/webp": ["webp"],
-    "image/avif": ["avif"],
-    "image/x-icon": ["ico"],
-    "audio/mpeg": ["mp3"],
-    "audio/x-wav": ["wav"],
-    "video/mp4": ["mp4"],
-    "video/webm": ["webm"],
-    "font/woff": ["woff"],
-    "font/woff2": ["woff2"],
-    "font/ttf": ["ttf"],
-    "font/otf": ["otf"],
-  }).flatMap(([type, extensions]) => extensions.map((extension) => [extension, type])),
-)
-
-const mime = (name: string) => types[path.extname(name).slice(1).toLowerCase()] ?? "application/octet-stream"
-
-/** A subset of Bun's file APIs, over the session's files and with the permissions the file tools ask. */
+/**
+ * A subset of Bun's file APIs, over the session's files and with the permissions the file tools ask.
+ * @deprecated Kept silently registered for backward compatibility; use `CodeModeFile.extension` (`file(path)`).
+ */
 export const extension = Extension.make({
   name: "bun",
   modules: { bun: "Bun" },

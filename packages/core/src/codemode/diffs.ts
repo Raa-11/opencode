@@ -42,17 +42,38 @@ export class Service extends Context.Service<Service, Collector>()("@opencode/Co
 // keeps only its counts.
 export const make = (changed: Effect.Effect<unknown> = Effect.void, restored?: State) => {
   const entries: File[] = restored ? restored.files.slice() : []
+  const appends = new Map<string, number>()
   let budget = restored ? restored.budget : MAX_PATCH_BYTES
+  const record = (recorded: File) => {
+    appends.delete(recorded.file)
+    if (entries.length >= MAX_FILES) return
+    // The saved state's optional keys can be absent but not undefined.
+    const change = Object.fromEntries(Object.entries(recorded).filter(([, value]) => value !== undefined)) as File
+    const { patch, ...counts } = change
+    const size = patch === undefined ? 0 : Buffer.byteLength(patch)
+    if (patch === undefined || size > budget) return void entries.push(counts)
+    budget -= size
+    entries.push(change)
+  }
   return {
-    record: (recorded: File) => {
-      if (entries.length >= MAX_FILES) return
-      // The saved state's optional keys can be absent but not undefined.
-      const change = Object.fromEntries(Object.entries(recorded).filter(([, value]) => value !== undefined)) as File
-      const { patch, ...counts } = change
-      const size = patch === undefined ? 0 : Buffer.byteLength(patch)
-      if (patch === undefined || size > budget) return void entries.push(counts)
-      budget -= size
-      entries.push(change)
+    record,
+    append: (recorded: File) => {
+      const index = appends.get(recorded.file)
+      const previous = index === undefined ? undefined : entries[index]
+      if (index !== undefined && previous !== undefined) {
+        const additions =
+          previous.additions !== undefined && recorded.additions !== undefined
+            ? previous.additions + recorded.additions
+            : undefined
+        entries[index] =
+          additions === undefined
+            ? { file: previous.file, status: previous.status }
+            : { file: previous.file, status: previous.status, additions, deletions: 0 }
+        return
+      }
+      const next = entries.length
+      record(recorded)
+      if (entries.length > next) appends.set(recorded.file, next)
     },
     files: (): ReadonlyArray<File> => entries.slice(),
     state: (): State => ({ files: entries.slice(), budget }),
@@ -90,11 +111,15 @@ export const written = (target: FileAccess.Target, status: Status, preview: Retu
 
 /** Text added to the end of a file: its lines are what it adds, counted without reading the file. */
 export const appended = (target: FileAccess.Target, status: Status, text: string | undefined) =>
-  record(
-    text === undefined
-      ? { file: target.resource, status }
-      : { file: target.resource, status, additions: lines(text), deletions: 0 },
-  )
+  Effect.flatMap(Effect.serviceOption(Service), (found) => {
+    if (Option.isNone(found)) return Effect.void
+    found.value.append(
+      text === undefined
+        ? { file: target.resource, status }
+        : { file: target.resource, status, additions: lines(text), deletions: 0 },
+    )
+    return found.value.changed
+  })
 
 const lines = (text: string) => {
   if (text === "") return 0

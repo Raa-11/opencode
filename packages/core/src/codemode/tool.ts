@@ -22,7 +22,7 @@ import {
   Error as ToolError,
   isIdempotent,
 } from "@opencode/schema/tool"
-import { Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Option, Ref, Schema, Scope, Semaphore } from "effect"
+import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Option, Ref, Schema, Scope, Semaphore } from "effect"
 import type { SessionSchema } from "../session/schema.js"
 import { toSessionError } from "../session/to-session-error.js"
 import { definition, normalizedName } from "../tool/runtime.js"
@@ -40,6 +40,7 @@ import { CodeModeCatalog } from "./catalog.js"
 import { CodeModeDiffs } from "./diffs.js"
 import { CodeModeExecution } from "./execution.js"
 import { CodeModeFetch } from "./fetch.js"
+import { CodeModeFile } from "./file.js"
 import { CodeModeJobRun } from "./job-run.js"
 import { ServerHandoff } from "./handoff-signal.js"
 import { CodeModeInputBlocks } from "./input-blocks.js"
@@ -149,7 +150,7 @@ export const DirectOffers = Context.Reference<((id: string) => boolean) | undefi
 )
 
 /**
- * How a request runs Code Mode, decided once by its caller: `full` (`full_codemode`) adds the `Bun` global
+ * How a request runs Code Mode, decided once by its caller: `full` (`full_codemode`) adds the `file` global
  * and the `timeout` and `background` inputs, `agents` (`codemode_agents`) adds agent() and llm().
  */
 export type Mode = {
@@ -185,8 +186,8 @@ function bindings(
   return { ...extra, sessionID, ...(inputs && { inputs }) }
 }
 
-/** The session's Location and file services, which a run with the experimental `Bun` global acts through. */
-export type Services = Location.Service | CodeModeBun.Services
+/** The session's Location and file services, which a run with the `file` global acts through. */
+export type Services = Location.Service | CodeModeFile.Services
 
 /** Those services alone, so a run they are given to keeps its own scope and the rest of its context. */
 export const services: Effect.Effect<Context.Context<Services>, never, Services> = Effect.gen(function* () {
@@ -209,7 +210,7 @@ export type Inventory = {
 
 const runExtensions = (mode: Mode) => [
   CodeModeFetch.extension,
-  ...(mode.full ? [CodeModeBun.extension] : []),
+  ...(mode.full ? [CodeModeFile.extension, CodeModeBun.extension] : []),
   ...(mode.agents ? [CodeModeAgents.extension] : []),
 ]
 const extensions = runExtensions({ full: true, agents: true })
@@ -234,6 +235,7 @@ const executionServices = (
   api?: Context.Context<Api>,
   agents?: CodeModeAgents.Interface,
   runID?: string,
+  track?: CodeModeExecution.Track,
 ) =>
   Effect.map(Effect.abortSignal, (signal) =>
     Context.add(
@@ -244,7 +246,12 @@ const executionServices = (
       CodeModeAgents.Service,
       (mode.agents && agents) || CodeModeAgents.unavailable,
     ).pipe(
-      Context.add(CodeModeExecution.Service, { ...context, signal, ...(runID === undefined ? {} : { runID }) }),
+      Context.add(CodeModeExecution.Service, {
+        ...context,
+        signal,
+        ...(runID === undefined ? {} : { runID }),
+        ...(track === undefined ? {} : { track }),
+      }),
       Context.add(Permission.Service, permission),
     ),
   )
@@ -256,7 +263,7 @@ export const formatTimeout = (ms: number) =>
   ms % 60_000 === 0 ? `${ms / 60_000} minute${ms === 60_000 ? "" : "s"}` : `${ms / 1000} seconds`
 
 // Invariant model-facing guidance; the changing tool catalog is delivered through Instructions. With `full_codemode`,
-// the runtime also has Bun's file APIs.
+// the runtime also has the `file(path)` global (and deprecated `Bun` kept silently for compatibility).
 const description = (full: boolean, repl: boolean) =>
   [
     full
@@ -268,7 +275,7 @@ const description = (full: boolean, repl: boolean) =>
       ? "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable, no `globalThis` needed).\nReturned values and logs enter conversation context; variables stay in the REPL. Keep intermediate results in variables, process them programmatically, and return only what you need for the next decision. Inspect stored results in subsequent calls instead of repeating work."
       : "Each call is a fresh program; nothing carries over from earlier calls.",
     full
-      ? "Use `fetch` for HTTP requests, and `Bun.file`, `Bun.write`, and `Bun.Glob` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
+      ? "Use `fetch` for HTTP requests and `file(path)` for file I/O instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
       : "Use `fetch` for HTTP requests. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.",
     'Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don\'t infer or normalize names; keep bracket notation like `tools.<namespace>["tool-name"](input)`.',
     "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.",
@@ -680,7 +687,7 @@ export const create = (options: {
     context: ToolContext & { readonly before?: Before },
   ) => Effect.Effect<Result, Error>
   readonly permission: Permission.Interface
-  /** The session's services, which full Code Mode's `Bun` global acts through. */
+  /** The session's services, which full Code Mode's `file` global acts through. */
   readonly services?: Context.Context<Services>
   /** What `opencode://` fetch sends requests through. Without it, `opencode://` fails as unavailable. */
   readonly api?: Context.Context<Api>
@@ -760,6 +767,31 @@ export const create = (options: {
         record(() => {}),
         restored?.diffs,
       )
+      // Handle methods returned by extensions (such as file(path).text()) are not wrapped by Host.observe, so they
+      // report their own start and finish rows through this hook.
+      const track: CodeModeExecution.Track = (row, effect) =>
+        Effect.suspend(() => {
+          let index: number | undefined
+          return Effect.acquireUseRelease(
+            record((items) => {
+              index = items.length
+              items.push({ tool: row.tool, status: "running", input: capInput(row.input, shown) })
+            }),
+            () => effect,
+            (_, exit) =>
+              index === undefined
+                ? Effect.void
+                : record((items) => {
+                    if (index === undefined || index >= items.length) return
+                    const status = Exit.isSuccess(exit)
+                      ? "completed"
+                      : Cause.hasInterruptsOnly(exit.cause)
+                        ? "interrupted"
+                        : "error"
+                    items[index] = { ...items[index], status }
+                  }),
+          )
+        })
       // Durable phases run as nested calls of the execute call. The registry's runner sets their ID, progress and
       // cancel itself, so only the execute call's context is passed on.
       const phases =
@@ -896,6 +928,7 @@ export const create = (options: {
               options.api,
               options.agents,
               runID,
+              track,
             ),
           ),
           Effect.provideService(CodeModeDiffs.Service, diffs),
