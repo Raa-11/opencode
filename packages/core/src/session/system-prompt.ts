@@ -6,9 +6,12 @@ export const PARALLEL_TOOLS_LINE =
   "- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other."
 
 export const CODEMODE_PARALLEL_LINE = [
-  "- In Code Mode, every call is a full model turn, so don't spend one on a single read, search, or shell command. Batch everything a decision needs into one script: run independent calls concurrently with `Promise.allSettled` (one failure won't cancel the rest), and run dependent steps sequentially in the same script. Start a new call only when the next step depends on inspecting the result first:",
+  "- Never run a single-call `execute` script when you already know another read, search, shell command, or edit you need. Combine independent calls in one `Promise.allSettled` (shell commands run concurrently; one failure won't cancel the rest), and put all ready edits plus their check command in the same script. Do not make speculative extra calls, and do not emit parallel `execute` calls in one turn:",
   "  ```js",
-  "  const [first, second] = await Promise.allSettled([readOneThing(), searchAnother()])",
+  "  const [a, b] = await Promise.allSettled([",
+  "    tools.shell({ command: \"rg -n 'foo' src\" }),",
+  '    tools.shell({ command: "git status -s" }),',
+  "  ])",
   "  ```",
 ].join("\n")
 
